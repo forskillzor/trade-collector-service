@@ -6,6 +6,7 @@
 package com.aandios.service
 
 import com.aandios.config.ExchangeConfig
+import com.aandios.exchange.ExchangeAdapter
 import com.aandios.exchange.ExchangeAdapterFactory
 import io.ktor.client.*
 import io.ktor.client.plugins.websocket.*
@@ -19,9 +20,13 @@ private val log = KotlinLogging.logger {}
 class ExchangeClient(
     private val config: ExchangeConfig,
     private val processor: TradeProcessor,
-    private val liquidationProcessor: LiquidationProcessor? = null
+    private val liquidationProcessor: LiquidationProcessor? = null,
+    private val adapter: ExchangeAdapter = ExchangeAdapterFactory.createAdapter(config.name),
+    private val combinedSilenceTimeoutMs: Long = 120_000L,
+    private val tradeSilenceTimeoutMs: Long = 60_000L,
+    private val watchdogCheckIntervalMs: Long = 10_000L,
+    private val reconnectBaseDelayMs: Long = 1_000L
 ) {
-    private val adapter = ExchangeAdapterFactory.createAdapter(config.name)
     private val clients = mutableMapOf<String, HttpClient>()
     private var clientScope: CoroutineScope? = null
 
@@ -64,7 +69,6 @@ class ExchangeClient(
     private suspend fun connectAndListenCombined(url: String, client: HttpClient) {
         var reconnectAttempts = 0
         val maxReconnectDelay = 30000L
-        val silenceTimeoutMs = 120_000L
         var frameCount = 0
 
         while (true) {
@@ -82,9 +86,9 @@ class ExchangeClient(
                     // Watchdog: force reconnect if no frames for silenceTimeoutMs
                     val watchdog = launch {
                         while (isActive) {
-                            delay(10_000)
-                            if (System.currentTimeMillis() - lastFrameTime > silenceTimeoutMs) {
-                                log.warn { "${config.name}: combined NO frames for ${silenceTimeoutMs / 1000}s — forcing reconnect" }
+                            delay(watchdogCheckIntervalMs)
+                            if (System.currentTimeMillis() - lastFrameTime > combinedSilenceTimeoutMs) {
+                                log.warn { "${config.name}: combined NO frames for ${combinedSilenceTimeoutMs / 1000}s — forcing reconnect" }
                                 this@webSocket.cancel("Combined stream silence timeout")
                             }
                         }
@@ -162,7 +166,6 @@ class ExchangeClient(
     private suspend fun connectAndListen(url: String, symbol: String, client: HttpClient) {
         var reconnectAttempts = 0
         val maxReconnectDelay = 30000L
-        val silenceTimeoutMs = 60_000L
 
         while (true) {
             try {
@@ -179,9 +182,9 @@ class ExchangeClient(
                     // Runs in a loop, checks every 10s
                     val watchdog = launch {
                         while (isActive) {
-                            delay(10_000)
-                            if (System.currentTimeMillis() - lastTradeTime > silenceTimeoutMs) {
-                                log.warn { "${config.name}/$symbol: NO trades for ${silenceTimeoutMs / 1000}s — forcing reconnect" }
+                            delay(watchdogCheckIntervalMs)
+                            if (System.currentTimeMillis() - lastTradeTime > tradeSilenceTimeoutMs) {
+                                log.warn { "${config.name}/$symbol: NO trades for ${tradeSilenceTimeoutMs / 1000}s — forcing reconnect" }
                                 this@webSocket.cancel("Trade silence timeout")
                             }
                         }
@@ -225,7 +228,7 @@ class ExchangeClient(
 
     private fun calculateReconnectDelay(attempt: Int, maxDelay: Long): Long {
         val shift = (attempt - 1).coerceIn(0, 5)
-        val delay = 1000L * (1L shl shift)
+        val delay = reconnectBaseDelayMs * (1L shl shift)
         return delay.coerceAtMost(maxDelay)
     }
 
